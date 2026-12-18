@@ -380,7 +380,8 @@ guard Control.listen() else {
 }
 
 manager.start()
-if rawArgs.isEmpty { runConfigFile() }
+// Flags such as --verbose are not options; they must not suppress the config.
+if !rawArgs.contains(where: { !$0.hasPrefix("--") }) { runConfigFile() }
 
 if rawArgs.contains("--verbose") {
     let timer = Timer(timeInterval: 3.0, repeats: true) { _ in
@@ -391,7 +392,16 @@ if rawArgs.contains("--verbose") {
     RunLoop.main.add(timer, forMode: .default)
 }
 
-signal(SIGINT) { _ in exit(0) }
-signal(SIGTERM) { _ in exit(0) }
+// exit() runs atexit handlers and flushes stdio, neither of which is safe from
+// inside a signal handler: a signal landing while the main thread holds the
+// malloc or stdio lock deadlocks the process instead of stopping it. Take the
+// signals on the main queue instead.
+let signalSources: [DispatchSourceSignal] = [SIGINT, SIGTERM].map { sig in
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    source.setEventHandler { exit(0) }
+    source.resume()
+    return source
+}
 
 NSApplication.shared.run()

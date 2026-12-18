@@ -203,12 +203,25 @@ enum Control {
     private static func accept(on listenFD: Int32) {
         let client = Darwin.accept(listenFD, nil, nil)
         guard client >= 0 else { return }
-        guard pendingClients < 32 else { close(client); return }
-        let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeoutNS
-        guard configure(client), sameUser(client),
-              let request = readMessage(from: client, limit: maxRequestBytes, until: deadline),
-              let args = decode(request) else { close(client); return }
+        guard pendingClients < 32, configure(client), sameUser(client) else { close(client); return }
+        // Counted from accept, not from a complete request: reads now run
+        // concurrently, so the cap also bounds how many threads can sit in a
+        // stalled client's read.
         pendingClients += 1
+        // Reading on the serial accept queue let one client that connects and
+        // then stalls hold up every other control request until its deadline.
+        replyQueue.async { serve(client) }
+    }
+
+    private static func finish(_ client: Int32) {
+        close(client)
+        ioQueue.async { pendingClients -= 1 }
+    }
+
+    private static func serve(_ client: Int32) {
+        let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeoutNS
+        guard let request = readMessage(from: client, limit: maxRequestBytes, until: deadline),
+              let args = decode(request) else { finish(client); return }
 
         DispatchQueue.main.async {
             let reply: String
@@ -235,8 +248,7 @@ enum Control {
                     _ = writeAll(output, to: client,
                                  until: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeoutNS)
                 }
-                close(client)
-                ioQueue.async { pendingClients -= 1 }
+                finish(client)
                 if stopping { DispatchQueue.main.async { exit(0) } }
             }
         }

@@ -95,17 +95,20 @@ final class RegressionTests {
             client.settimeout(4)
             client.connect(path)
             return client
-        slow = connect()
-        slow.sendall(b'width=8')
-        time.sleep(2.3)
-        assert slow.recv(1) == b''
-        slow.close()
-        subprocess.run([sys.argv[1], '--control-client-probe'], check=True, timeout=4)
         def ping():
             with connect() as client:
                 client.sendall(b'--ping\0')
                 client.shutdown(socket.SHUT_WR)
                 assert client.recv(8) == b'ok'
+        slow = connect()
+        slow.sendall(b'width=8')
+        started = time.time()
+        ping()
+        assert time.time() - started < 1, 'a stalled client blocked another request'
+        time.sleep(2.3)
+        assert slow.recv(1) == b''
+        slow.close()
+        subprocess.run([sys.argv[1], '--control-client-probe'], check=True, timeout=4)
         ping()
         for payload in [b'\xff\0', b'width=8', b'x' * 65537 + b'\0']:
             with connect() as client:
