@@ -23,10 +23,13 @@ enum WSEvent {
     static let spawn: [UInt32] = [windowCreate, windowDestroy]
 }
 
+// The payload is only valid for the duration of the callback, so every handler
+// copies what it needs out of it before possibly deferring to the main queue.
+
 private func modifyHandler(_ event: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int, _ ctx: UnsafeMutableRawPointer?) {
     guard let data, len >= MemoryLayout<UInt32>.size else { return }
     let wid = data.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
-    BorderManager.shared?.handleWindowEvent(event, wid: wid)
+    Events.onMain { BorderManager.shared?.handleWindowEvent(event, wid: wid) }
 }
 
 private func spawnHandler(_ event: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int, _ ctx: UnsafeMutableRawPointer?) {
@@ -34,18 +37,40 @@ private func spawnHandler(_ event: UInt32, _ data: UnsafeMutableRawPointer?, _ l
     guard let data, len >= 12 else { return }
     let sid = data.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
     let wid = data.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
-    BorderManager.shared?.handleSpawnEvent(event, wid: wid, spaceID: sid)
+    Events.onMain { BorderManager.shared?.handleSpawnEvent(event, wid: wid, spaceID: sid) }
 }
 
 private func spaceHandler(_ event: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int, _ ctx: UnsafeMutableRawPointer?) {
-    BorderManager.shared?.handleSpaceChange()
+    Events.onMain { BorderManager.shared?.handleSpaceChange() }
 }
 
 private func frontHandler(_ event: UInt32, _ data: UnsafeMutableRawPointer?, _ len: Int, _ ctx: UnsafeMutableRawPointer?) {
-    BorderManager.shared?.scheduleFocusRefresh()
+    Events.onMain { BorderManager.shared?.scheduleFocusRefresh() }
 }
 
 enum Events {
+    /// Notifications that arrived on a thread other than main and were
+    /// re-dispatched. Only touched on the main thread.
+    nonisolated(unsafe) static var offMainDeliveries = 0
+
+    /// SkyLight runs notification callbacks on whichever thread pulls events
+    /// off the connection, and that is not only the main thread: AppKit's
+    /// NSEventThread pulls them too. BorderManager is main-thread-only state,
+    /// so a callback on that thread raced the main thread over every
+    /// dictionary in it - in practice a crash inside
+    /// `eventCounts[event] += 1` every couple of days, when one thread found
+    /// the placeholder the other had left there mid-write.
+    ///
+    /// On the main thread the handler still runs inline, so the drag path
+    /// gains no runloop hop.
+    static func onMain(_ body: @escaping () -> Void) {
+        if pthread_main_np() != 0 { body(); return }
+        DispatchQueue.main.async {
+            offMainDeliveries += 1
+            body()
+        }
+    }
+
     typealias Handler = @convention(c) (UInt32, UnsafeMutableRawPointer?, Int, UnsafeMutableRawPointer?) -> Void
 
     static func register() {

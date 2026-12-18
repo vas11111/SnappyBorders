@@ -246,6 +246,25 @@ final class RegressionTests {
         expectEqual(OpCounts.draws, draws + border.stripCount) // a resize gesture repaints all
     }
 
+    func testOffMainNotificationsRunOnMain() {
+        var ranOnMain: [Bool] = []
+        let before = Events.offMainDeliveries
+        Events.onMain { ranOnMain.append(pthread_main_np() != 0) } // inline on main
+        expectEqual(ranOnMain, [true])
+        let sent = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            Events.onMain { ranOnMain.append(pthread_main_np() != 0) }
+            sent.signal()
+        }
+        sent.wait()
+        let deadline = Date().addingTimeInterval(2)
+        while ranOnMain.count < 2 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expectEqual(ranOnMain, [true, true])
+        expectEqual(Events.offMainDeliveries, before + 1)
+    }
+
     func testOversizedRenderRefusesAllocation() {
         let border = BorderWindow(targetWID: 0)
         border.simulated = true
@@ -302,6 +321,7 @@ let tests: [(String, () throws -> Void)] = [
     ("bounded bitmap allocations", suite.testOversizedRenderRefusesAllocation),
     ("edge-drag move defers to resize", suite.testMoveRefusesSizeChangeAndKeepsFrame),
     ("resync repaints only after resize", suite.testResyncRepaintsOnlyAfterResize),
+    ("off-main notifications run on main", suite.testOffMainNotificationsRunOnMain),
     ("socket isolation, limits and slow clients", suite.testControlSocketIsolationAndSlowClients),
 ]
 for (name, test) in tests {

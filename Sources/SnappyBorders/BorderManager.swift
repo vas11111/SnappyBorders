@@ -317,6 +317,7 @@ final class BorderManager {
 
     func resetCounters() {
         eventCounts.removeAll()
+        Events.offMainDeliveries = 0
         OpCounts.reset()
         moveTiming = Timing(); resizeTiming = Timing()
         focusTiming = Timing(); frontQueryTiming = Timing()
@@ -523,6 +524,7 @@ final class BorderManager {
             .map { "\(names[$0.key] ?? "\($0.key)")=\($0.value)" }
             .joined(separator: " ")
         lines.append("  events:   \(counts.isEmpty ? "none" : counts)")
+        lines.append("  off-main deliveries (moved to main): \(Events.offMainDeliveries)")
         for (wid, border) in borders.sorted(by: { $0.key < $1.key }) {
             let t = WS.bounds(wid) ?? .zero
             let outset = (border.overrides ?? settings).outset
