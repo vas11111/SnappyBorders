@@ -188,6 +188,12 @@ final class BorderWindow {
     /// drops mid-gesture is never noticed and the border stays broken. A resync
     /// after a resize settles repairs that.
     private var pendingResync = false
+    /// Whether the border changed size since the last resync. Only a resize
+    /// paints while the window server may be swapping backing stores, so only
+    /// then does a resync need to repaint. After a pure move every strip still
+    /// holds what it painted before the gesture (a move paints nothing), and
+    /// repainting all of them is four drawing operations for no change.
+    private var resizedSinceResync = false
 
     func markNeedsResync() { pendingResync = true }
 
@@ -461,7 +467,10 @@ final class BorderWindow {
         // deliberately keeps the existing allocation, because reshaping is the
         // one operation that can leave a border clipped.
         if pendingResync {
-            for i in strips.indices { strips[i].content = nil }
+            if resizedSinceResync {
+                for i in strips.indices { strips[i].content = nil }
+            }
+            resizedSinceResync = false
             appliedOrder = 0
         }
         pendingResync = false
@@ -712,6 +721,7 @@ final class BorderWindow {
             changedScale = updated != scale
         }
 
+        if sizeChanged && !strips.isEmpty { resizedSinceResync = true }
         if strips.isEmpty || changedScale {
             guard buildStrips(frame: frame, settings: s) else { return }
         } else if sizeChanged || pendingResync || layoutRects != stripLayout(s, frameSize: frame.size).map({ $0.1 }) {
@@ -768,16 +778,24 @@ final class BorderWindow {
 
     /// Hot path for a drag: all strips move together in one transaction, and
     /// nothing is redrawn because the border's content has not changed.
-    func move(targetOrigin: CGPoint, settings: Settings) {
-        guard !strips.isEmpty, isOrderedIn, !tooSmall else { return }
-        guard abs(targetOrigin.x) <= 1_000_000, abs(targetOrigin.y) <= 1_000_000 else { hide(); return }
+    ///
+    /// Returns false, without moving anything, when the target's size no
+    /// longer matches the border: the "move" is then the origin half of an
+    /// edge resize and needs a full update instead.
+    @discardableResult
+    func move(target bounds: CGRect, settings: Settings) -> Bool {
+        guard !strips.isEmpty, isOrderedIn, !tooSmall else { return true }
+        guard bounds.size == targetSize else { return false }
+        let targetOrigin = bounds.origin
+        guard abs(targetOrigin.x) <= 1_000_000, abs(targetOrigin.y) <= 1_000_000 else { hide(); return true }
         let s = overrides ?? settings
         let origin = CGPoint(x: targetOrigin.x - s.outset, y: targetOrigin.y - s.outset)
-        guard origin != windowFrame.origin else { return }
+        guard origin != windowFrame.origin else { return true }
         let moved = CGRect(origin: origin, size: windowFrame.size)
         moveStrips(to: moved)
         // Deliberately no display check here: crossing screens is handled on
         // the next update, and only if the backing scale actually differs.
+        return true
     }
 
     private func moveStrips(to frame: CGRect) {

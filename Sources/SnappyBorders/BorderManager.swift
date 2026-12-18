@@ -40,6 +40,13 @@ final class BorderManager {
     /// A reorder naming a window we do not currently consider focused is the
     /// only way focus can move without the frontmost application changing.
     private var focusHintPending = false
+    /// The focused window is one we cannot border (a blacklisted or
+    /// non-whitelisted app, a window whose owner we could not resolve).
+    /// Without remembering that, the cheap front-process check below never
+    /// short-circuits while such a window has focus, and every focus hint
+    /// re-resolves the front window, re-queries it and re-sends the
+    /// notification list.
+    private var focusedUntracked = false
     private var resizeTiming = Timing()
     private var focusTiming = Timing()
 
@@ -139,24 +146,23 @@ final class BorderManager {
             // Hot path: only the origin moved, so skip every query except the
             // one that tells us where the window went.
             guard let border = borders[wid] else { return }
+            var sizeChanged = false
             timed(&moveTiming) {
                 if let bounds = WS.bounds(wid) {
-                    border.move(targetOrigin: bounds.origin, settings: settings)
+                    sizeChanged = !border.move(target: bounds, settings: settings)
                 }
             }
+            // Dragging the left or top edge reports a move as well as a
+            // resize, and by the time either is handled the size has already
+            // changed. Moving the old-sized frame to the new origin would put
+            // the opposite edge's strip inside the window until the resize is
+            // handled, so let the resize path place everything at once.
+            if sizeChanged { enqueueResize(wid) }
             scheduleSettle(wid)
 
         case WSEvent.windowResize:
-            // Coalesce. A live resize delivers events faster than a redraw
-            // completes, and handling each one in turn builds a backlog that
-            // makes the border trail further and further behind. Collapsing a
-            // runloop pass worth of events into one update, using the latest
-            // bounds, keeps it attached.
             guard borders[wid] != nil else { return }
-            pendingResize.insert(wid)
-            guard !resizeDrainScheduled else { return }
-            resizeDrainScheduled = true
-            DispatchQueue.main.async { [weak self] in self?.drainResizes() }
+            enqueueResize(wid)
 
         case WSEvent.windowReorder, WSEvent.windowLevel:
             if let border = borders[wid], let snap = WS.snapshot(wid) {
@@ -187,6 +193,11 @@ final class BorderManager {
         case WSEvent.windowClose:
             destroyBorder(wid)
             syncNotifications()
+            // Closing the focused window hands focus to another window of the
+            // same app, which does not change the front process. Nothing else
+            // is guaranteed to arm a focus check, and the destroy event that
+            // follows finds no border left and so does not either.
+            if wid == focusedWID { scheduleFocusRefresh() }
 
         case WSEvent.windowTitle, WSEvent.windowUpdate:
             scheduleFocusRefresh(authoritative: false)
@@ -194,6 +205,17 @@ final class BorderManager {
         default:
             break
         }
+    }
+
+    /// Coalesce. A live resize delivers events faster than a redraw completes,
+    /// and handling each one in turn builds a backlog that makes the border
+    /// trail further and further behind. Collapsing a runloop pass worth of
+    /// events into one update, using the latest bounds, keeps it attached.
+    private func enqueueResize(_ wid: UInt32) {
+        pendingResize.insert(wid)
+        guard !resizeDrainScheduled else { return }
+        resizeDrainScheduled = true
+        DispatchQueue.main.async { [weak self] in self?.drainResizes() }
     }
 
     private func drainResizes() {
@@ -259,6 +281,11 @@ final class BorderManager {
             if let border = borders[wid], border.spaceID == spaceID || border.sticky {
                 destroyBorder(wid)
                 syncNotifications()
+                scheduleFocusRefresh()
+            } else if wid == focusedWID, borders[wid] == nil {
+                // An unbordered focused window went away (no close event
+                // reaches us for it): stop treating it as focus.
+                focusedUntracked = false
                 scheduleFocusRefresh()
             }
         default:
@@ -355,7 +382,7 @@ final class BorderManager {
         // was raised - and checking that costs well under a microsecond.
         let frontProcess = WS.frontProcessKey()
         if frontProcess == lastFrontProcess, !focusHintPending, focusedWID != 0,
-           borders[focusedWID]?.focused == true {
+           borders[focusedWID]?.focused == true || (focusedUntracked && borders[focusedWID] == nil) {
             return
         }
         lastFrontProcess = frontProcess
@@ -370,10 +397,17 @@ final class BorderManager {
         // focus in that case makes every border blink off, so keep the last
         // known focus until something real takes over.
         guard front != 0 else { return }
-        guard front != focusedWID || borders[front]?.focused != true else { return }
+        if front == focusedWID {
+            if borders[front]?.focused == true { return }
+            // Whether a window can be bordered does not change while it lives
+            // (only a settings change can alter it, and that resets the flag),
+            // so there is nothing to retry.
+            if focusedUntracked && borders[front] == nil { return }
+        }
 
         let previous = focusedWID
         focusedWID = front
+        focusedUntracked = false
 
         if previous != 0, let border = borders[previous], border.focused {
             if let snap = WS.snapshot(previous) {
@@ -381,17 +415,18 @@ final class BorderManager {
                 refreshOwnWIDsIfNeeded(border)
             }
         }
-        if front != 0 {
-            if let border = borders[front] {
-                if let snap = WS.snapshot(front) {
-                    border.update(target: snap, settings: settings, focused: true)
-                    refreshOwnWIDsIfNeeded(border)
-                }
-            } else if let snap = WS.snapshot(front, includeCornerRadius: true), snap.isSuitable {
-                // A window we had not seen yet just took focus.
-                makeBorder(for: snap, spaceID: 0)
-                borders[front]?.update(target: snap, settings: settings, focused: true)
+        if let border = borders[front] {
+            if let snap = WS.snapshot(front) {
+                border.update(target: snap, settings: settings, focused: true)
+                refreshOwnWIDsIfNeeded(border)
+            }
+        } else if let snap = WS.snapshot(front, includeCornerRadius: true), snap.isSuitable {
+            // A window we had not seen yet just took focus. makeBorder draws
+            // it focused already, because focusedWID was set above.
+            if makeBorder(for: snap, spaceID: 0) != nil {
                 syncNotifications()
+            } else {
+                focusedUntracked = true
             }
         }
     }
@@ -436,6 +471,9 @@ final class BorderManager {
         if mask.contains(.recreate) {
             let tracked = Array(borders.keys)
             for wid in tracked { destroyBorder(wid) }
+            // The app lists may have changed, so whether the focused window
+            // can be bordered has to be decided again.
+            focusedUntracked = false
             if settings.enabled { adoptExistingWindows(); refreshFocus() }
             return
         }

@@ -210,6 +210,42 @@ final class RegressionTests {
         expectEqual(border.cornerRadius, 0)
     }
 
+    func testMoveRefusesSizeChangeAndKeepsFrame() {
+        let border = BorderWindow(targetWID: 0)
+        border.simulated = true
+        let settings = Settings()
+        update(border, size: CGSize(width: 300, height: 200), settings: settings)
+        let before = border.borderFrame
+        // Left-edge drag: origin and size change together.
+        expectFalse(border.move(target: CGRect(x: -20, y: 0, width: 320, height: 200), settings: settings))
+        expectEqual(border.borderFrame, before)
+        expectTrue(border.move(target: CGRect(x: 50, y: 30, width: 300, height: 200), settings: settings))
+        expectEqual(border.borderFrame.origin, CGPoint(x: 50 - settings.outset, y: 30 - settings.outset))
+        expectEqual(border.borderFrame.size, before.size)
+    }
+
+    func testResyncRepaintsOnlyAfterResize() {
+        let border = BorderWindow(targetWID: 0)
+        border.simulated = true
+        let settings = Settings()
+        update(border, size: CGSize(width: 300, height: 200), settings: settings)
+        _ = border.move(target: CGRect(x: 40, y: 0, width: 300, height: 200), settings: settings)
+        var draws = OpCounts.draws
+        border.markNeedsResync()
+        var snapshot = WS.Snapshot()
+        snapshot.bounds = CGRect(x: 40, y: 0, width: 300, height: 200)
+        snapshot.cornerRadius = 16
+        snapshot.hasCornerRadius = true
+        border.update(target: snapshot, settings: settings, focused: true)
+        expectEqual(OpCounts.draws, draws) // a move gesture leaves content alone
+        snapshot.bounds.size = CGSize(width: 340, height: 200)
+        border.update(target: snapshot, settings: settings, focused: true)
+        draws = OpCounts.draws
+        border.markNeedsResync()
+        border.update(target: snapshot, settings: settings, focused: true)
+        expectEqual(OpCounts.draws, draws + border.stripCount) // a resize gesture repaints all
+    }
+
     func testOversizedRenderRefusesAllocation() {
         let border = BorderWindow(targetWID: 0)
         border.simulated = true
@@ -264,6 +300,8 @@ let tests: [(String, () throws -> Void)] = [
     ("strip reuse and glow layout", suite.testColorChangeReusesStripsAndGlowChangeUpdatesLayout),
     ("hidden focus and square corners", suite.testHiddenBorderTracksFocusAndZeroCornerRadius),
     ("bounded bitmap allocations", suite.testOversizedRenderRefusesAllocation),
+    ("edge-drag move defers to resize", suite.testMoveRefusesSizeChangeAndKeepsFrame),
+    ("resync repaints only after resize", suite.testResyncRepaintsOnlyAfterResize),
     ("socket isolation, limits and slow clients", suite.testControlSocketIsolationAndSlowClients),
 ]
 for (name, test) in tests {
